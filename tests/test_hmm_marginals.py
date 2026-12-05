@@ -22,11 +22,17 @@ and ``marginal_log_likelihood`` (AR-HMM, robust AR-HMM) compute dynamax's
     by the likelihood gap at every frame and underflow after about 100 nats
     in float32 (about 700 in float64).
 
+  Beyond float64's range they stay finite and put each frame in the state
+  the likelihoods favor: through a rare switch, where dynamax in float64
+  returns NaN, and where every state but one is beyond float64's range and
+  that one cannot reach the next frame's best state.
+
 The float32 inputs are AR models whose state means are fixed points (``Ab``'s
 dynamics zero, its offsets the means) with identity noise, so that each
-frame's log likelihoods are set by the latent position. Every likelihood gap
-is below 745 nats, so that nothing underflows in float64. The robust AR-HMM
-uses 1000 degrees of freedom, which keep the gaps above float32's range.
+frame's log likelihoods are set by the latent position. In the inputs
+compared with float64, every likelihood gap is below 745 nats, so that
+nothing underflows in float64. The robust AR-HMM uses 1000 degrees of
+freedom, which keep the gaps above float32's range.
 """
 
 import jax
@@ -185,6 +191,72 @@ def test_float32_marginal_log_likelihood_where_the_filter_underflows(blocked, ml
     high; the float32 value equals float64's to float32 rounding."""
     actual, expected = in_both_precisions(mll, blocked)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-3)
+
+
+@pytest.fixture(scope="module")
+def blocked_beyond_float64():
+    """The layout of ``blocked`` on a square of side 80 (likelihood gaps of
+    3200 and 6400 nats, about 1000 and 1300 for the robust AR-HMM), with the
+    transition matrix's zeros as exact zeros, as a float32 draw has them for
+    low-usage states. At frame 9 every state but 1 is beyond float64's
+    range, and state 1 cannot reach state 2."""
+    means = [(0, 0), (80, 0), (0, 80), (80, 80)]
+    pi = np.array(
+        [
+            [0.90, 0.05, 0.00, 0.05],
+            [0.05, 0.90, 0.00, 0.05],
+            [0.05, 0.00, 0.90, 0.05],
+            [0.00, 0.05, 0.05, 0.90],
+        ]
+    )
+    positions = [means[1]] * 10 + [means[2]] * 50
+    return fixed_point_model(means, positions, pi)
+
+
+@pytest.fixture(scope="module")
+def rare_switch_beyond_float64():
+    """Two states 80 apart (gap of 3200 nats, about 1000 for the robust
+    AR-HMM), off-diagonal transitions 1e-10, and the latent at state 0's mean
+    for 50 frames, then at state 1's for 50."""
+    means = [(0, 0), (80, 0)]
+    pi = np.array([[1 - 1e-10, 1e-10], [1e-10, 1 - 1e-10]])
+    return fixed_point_model(means, [means[0]] * 50 + [means[1]] * 50, pi)
+
+
+def float32_marginals(marginals, model):
+    with jax.enable_x64(False):
+        actual = np.asarray(marginals(cast(model, np.float32)))[0]
+    assert np.isfinite(actual).all(), f"{np.isnan(actual).any(-1).sum()} NaN frames"
+    return actual
+
+
+@pytest.mark.parametrize("marginals", MARGINALS, ids=["arhmm", "robust_arhmm", "allo_keypoint_slds"])
+def test_float32_marginals_through_a_rare_switch_beyond_float64_range(
+    rare_switch_beyond_float64, marginals
+):
+    """dynamax in float64 returns NaN before the switch; the float32
+    marginals are finite and put frames 0-49 in state 0 and 50-99 in
+    state 1."""
+    actual = float32_marginals(marginals, rare_switch_beyond_float64)
+    np.testing.assert_array_equal(actual.argmax(-1), [0] * 50 + [1] * 50)
+    assert actual.max(-1).min() > 0.99
+
+
+@pytest.mark.parametrize("marginals", MARGINALS, ids=["arhmm", "robust_arhmm", "allo_keypoint_slds"])
+def test_float32_marginals_keep_a_possible_state_beyond_float64_range(
+    blocked_beyond_float64, marginals
+):
+    """The float32 marginals are finite and put frames 0-8 in state 1 and
+    11-59 in state 2."""
+    actual = float32_marginals(marginals, blocked_beyond_float64)
+    assert actual[:9, 1].min() > 0.99
+    assert actual[11:, 2].min() > 0.99
+
+
+@pytest.mark.parametrize("mll", [arhmm_mll, robust_mll], ids=["arhmm", "robust_arhmm"])
+def test_float32_marginal_log_likelihood_beyond_float64_range(blocked_beyond_float64, mll):
+    with jax.enable_x64(False):
+        assert np.isfinite(mll(cast(blocked_beyond_float64, np.float32)))
 
 
 def prior_like_problem():

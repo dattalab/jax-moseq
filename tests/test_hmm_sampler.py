@@ -15,7 +15,10 @@ every model's discrete states.
   what the float64 arithmetic draws given the same uniform draws, including
   where float32 probabilities would underflow and the float64 arithmetic run
   in float32 (released jax-moseq 0.3.8, dynamax) ends a segment in a run of
-  state 0.
+  state 0, and where states are beyond float64's range, which the float64
+  arithmetic gives probability zero rather than the floor. A segment never
+  runs out of possible states, even where every state but one is beyond
+  float64's range and that one cannot reach the next frame's best state.
 """
 
 import jax
@@ -120,6 +123,23 @@ def prior_like():
     return {"pi": pi, "lls": lls}
 
 
+@pytest.fixture(scope="module")
+def beyond_float64():
+    """A prior-like transition matrix, each frame's best state in runs of 20
+    frames, and every other state 600 or 900 nats down: 600 nats is within
+    float64's range, where dynamax's floor raises the state to 1e-15, and
+    900 nats is beyond it, where the state's float64 probability is zero."""
+    rng = np.random.default_rng(13)
+    num_timesteps, num_states = 200, 10
+    pi = 10 ** rng.uniform(-20, -8, size=(num_states, num_states))
+    np.fill_diagonal(pi, 0)
+    pi[np.diag_indices(num_states)] = 1 - pi.sum(1)
+    best = np.repeat(rng.integers(0, num_states, num_timesteps // 20), 20)
+    lls = np.where(rng.random((num_timesteps, num_states)) < 0.5, -600.0, -900.0)
+    lls[np.arange(num_timesteps), best] = 0.0
+    return {"pi": pi, "lls": lls}
+
+
 def test_one_segment_matches_dynamax(problem):
     for i, seed in enumerate(jr.split(jr.PRNGKey(1), 4)):
         args = (seed, problem["pi"], problem["lls"][i], problem["mask"][i])
@@ -202,14 +222,18 @@ def test_float64_floor_matches_dynamax(prior_like):
         np.testing.assert_array_equal(probability_space_sample(pi, lls, u), z_ref)
 
 
-def test_float32_draws_what_float64_arithmetic_draws(prior_like):
+@pytest.mark.parametrize("problem_name", ["prior_like", "beyond_float64"])
+def test_float32_draws_what_float64_arithmetic_draws(problem_name, request):
     """In float32, where every state more than about 87 nats down
     underflows, the draws equal the float64 arithmetic's (the NumPy
     reference on the same float32 inputs, given the float32 path's own
     uniform draws) on every frame, and the marginal log likelihood agrees
-    with float64 dynamax's to float32 rounding."""
-    pi32 = np.asarray(prior_like["pi"], np.float32)
-    lls32 = np.asarray(prior_like["lls"], np.float32)
+    with float64 dynamax's to float32 rounding; so they do where states are
+    beyond float64's range, which the float64 arithmetic gives probability
+    zero rather than the floor."""
+    problem = request.getfixturevalue(problem_name)
+    pi32 = np.asarray(problem["pi"], np.float32)
+    lls32 = np.asarray(problem["lls"], np.float32)
     num_timesteps = lls32.shape[0]
     log_norm_ref, _ = dynamax_sample(
         jr.PRNGKey(0), jnp.asarray(pi32, float), jnp.asarray(lls32, float), jnp.ones(num_timesteps)
@@ -262,3 +286,29 @@ def test_float32_keeps_the_segment_end():
             z = np.asarray(z)
             assert z[-1] != 0, f"segment ends in state 0: {z.tolist()}"
             np.testing.assert_array_equal(z, probability_space_sample(gap_transitions(), lls, u))
+
+
+def test_float32_keeps_a_possible_state_beyond_float64_range():
+    """As above, but every other state is 800 nats down, beyond float64's
+    range, and the transition matrix's zeros are exact zeros, as a float32
+    draw of the transition matrix has them for low-usage states. At frame 9
+    every state but 1 is beyond float64's range, and state 1 cannot reach
+    state 2. Those states keep negligible probabilities rather than none, so
+    frame 10 still has possible states: the marginal log likelihood is
+    finite, and the segment reaches state 2 through state 3 and stays there
+    to its end."""
+    num_timesteps, num_states = 60, 4
+    lls = np.full((num_timesteps, num_states), -800.0)
+    lls[:10, 1] = 0.0
+    lls[10:, 2] = 0.0
+    with jax.enable_x64(False):
+        pi = jnp.asarray(gap_transitions(), jnp.float32)
+        lls32 = jnp.asarray(lls, jnp.float32)
+        mask = jnp.ones(num_timesteps, jnp.float32)
+        for seed in jr.split(jr.PRNGKey(7), 5):
+            log_norm, z = sample_hmm_stateseq(seed, pi, lls32, mask)
+            z = np.asarray(z)
+            assert np.isfinite(log_norm)
+            np.testing.assert_array_equal(z[:9], 1)
+            np.testing.assert_array_equal(z[11:], 2)
+            assert 3 in z[9:11], f"no path from state 1 to state 2: {z.tolist()}"
