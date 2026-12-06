@@ -264,13 +264,14 @@ def _hmm_log_filter(log_transition_matrix, log_likelihoods, eps=1e-15, per_frame
         # Entries below float64's range stay unnormalized, so that they stay
         # below it, unless the time step has no other possible state.
         log_filtered = jnp.where(below & ~below.all(), log_joint, log_joint - log_c)
-        # Without the barrier, XLA fuses this step's arithmetic into the update
-        # of log_probs and copies all of log_probs at every time step, which
-        # makes the filter's time grow with the square of the segment length.
-        log_filtered = lax.optimization_barrier(log_filtered)
         log_probs = log_probs.at[t].set(log_filtered)
+        # The prediction reads the filtered row back out of log_probs, so
+        # that nothing reads log_probs from before the update. Otherwise XLA
+        # can fuse this step's arithmetic into the prediction and copy all of
+        # log_probs at every time step to keep the old values, which makes the
+        # filter's time grow with the square of the segment length.
         log_predicted = jax.nn.logsumexp(
-            log_filtered[:, na] + log_transition_matrix, axis=0
+            log_probs[t][:, na] + log_transition_matrix, axis=0
         )
         frame_norm = log_c + ll_max[t] if per_frame else None
         return (log_norm + log_c + ll_max[t], log_predicted, log_probs), frame_norm
