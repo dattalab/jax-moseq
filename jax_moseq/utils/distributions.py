@@ -6,6 +6,16 @@ import tensorflow_probability.substrates.jax.distributions as tfd
 from dynamax.hidden_markov_model.inference import hmm_filter, hmm_smoother
 from jax_moseq.utils import convert_data_precision
 
+# Log of float64's smallest positive value, 2**-1074. dynamax's float64
+# filter raises unnormalized filtered probabilities below 1e-15 to 1e-15 but
+# leaves zeros at zero, and a probability below this value is zero in
+# float64, so the log-space filter raises only entries above it to the
+# floor. Where float64 subnormals are kept, as IEEE arithmetic keeps them,
+# float64 reaches zero within a nat of this value; a backend that flushes
+# them to zero, as XLA's CPU backend does, reaches it at log(2**-1022), about
+# -708.4.
+_LOG_FLOAT64_TINY = -744.4400719213812
+
 na = jnp.newaxis
 
 
@@ -200,11 +210,22 @@ def _hmm_log_filter(log_transition_matrix, log_likelihoods, eps=1e-15, per_frame
     At each time step, the predicted probabilities times the likelihoods
     scaled by the time step's largest are normalized as dynamax normalizes
     them: entries below ``eps`` are raised to ``eps`` and impossible states
-    (log probability ``-inf``) stay impossible. Entries too small for the
-    floating-point range keep finite log values and are raised to ``eps``.
-    Each time step's log likelihoods are overwritten with its filtered log
-    probabilities, so that one ``(num_timesteps, num_states)`` array serves
-    both.
+    (log probability ``-inf``) stay impossible. Entries that only float32
+    probabilities can't hold keep finite log values and are raised to
+    ``eps``. An entry below float64's smallest positive value, which is zero
+    in dynamax's float64 filter (see ``_LOG_FLOAT64_TINY`` for backends that
+    flush float64 subnormals), is neither raised nor normalized: it keeps
+    its unnormalized log value, so that it stays below float64's range and
+    adds nothing to a float32 sum that also holds an entry within that
+    range, as float64's zero adds nothing, while the state stays possible.
+    Rarely, several such entries reach a state that nothing else reaches
+    and together put it within float64's range, where float64 has zero.
+    Only at a time step where every entry is below float64's range, which
+    float64 would leave with no possible state, are they normalized; their
+    weights there carry the normalizers they skipped, so they are
+    approximate. Each time step's log likelihoods are overwritten with its
+    filtered log probabilities, so that one ``(num_timesteps, num_states)``
+    array serves both.
 
     Parameters
     ----------
@@ -213,7 +234,8 @@ def _hmm_log_filter(log_transition_matrix, log_likelihoods, eps=1e-15, per_frame
     log_likelihoods: jax array, shape (num_timesteps, num_states)
         Log likelihoods of emissions, zero at masked time steps
     eps: float, default=1e-15
-        Smallest unnormalized probability of a possible state
+        Floor to which unnormalized probabilities within float64's range
+        are raised
     per_frame: bool, default=False
         Return each time step's log normalizer instead of their running
         total
@@ -224,7 +246,8 @@ def _hmm_log_filter(log_transition_matrix, log_likelihoods, eps=1e-15, per_frame
         Marginal log likelihood, accumulated over the time steps in order;
         with ``per_frame``, each time step's contribution to it
     log_filtered: jax array, shape (num_timesteps, num_states)
-        Log filtered probabilities
+        Log filtered probabilities, with entries below float64's range
+        unnormalized
     """
     num_timesteps, num_states = log_likelihoods.shape
     dtype = log_likelihoods.dtype
@@ -235,11 +258,12 @@ def _hmm_log_filter(log_transition_matrix, log_likelihoods, eps=1e-15, per_frame
     def forward(carry, t):
         log_norm, log_predicted, log_probs = carry
         log_joint = log_predicted + (log_probs[t] - ll_max[t])
-        log_joint = jnp.where(
-            jnp.isfinite(log_joint), jnp.maximum(log_joint, log_eps), log_joint
-        )
+        below = log_joint < _LOG_FLOAT64_TINY
+        log_joint = jnp.where(below, log_joint, jnp.maximum(log_joint, log_eps))
         log_c = jax.nn.logsumexp(log_joint)
-        log_filtered = log_joint - log_c
+        # Entries below float64's range stay unnormalized, so that they stay
+        # below it, unless the time step has no other possible state.
+        log_filtered = jnp.where(below & ~below.all(), log_joint, log_joint - log_c)
         log_probs = log_probs.at[t].set(log_filtered)
         log_predicted = jax.nn.logsumexp(
             log_filtered[:, na] + log_transition_matrix, axis=0
@@ -265,11 +289,15 @@ def hmm_marginal_log_likelihood(transition_matrix, log_likelihoods):
     probabilities (the forward pass of
     :py:func:`sample_hmm_stateseq_from_log_likelihoods`): entries below
     1e-15 are raised to 1e-15, as dynamax raises them, including entries
-    that would underflow to zero as float32 probabilities, and the
-    per-frame log normalizers are added with ``jnp.sum``. Where
-    ``hmm_filter`` in float32 would find every state's probability zero, the
-    float32 value is that of ``hmm_filter`` in float64, up to rounding, on
-    inputs where float64 probabilities do not underflow.
+    that would underflow to zero as float32 probabilities but not entries
+    below float64's range, which are left unnormalized as float64 leaves
+    them at zero (see :py:func:`_hmm_log_filter`), and the per-frame log
+    normalizers are added with ``jnp.sum``. Where ``hmm_filter`` in float32
+    would find every state's probability zero, the float32 value is that of
+    ``hmm_filter`` in float64, up to rounding, on inputs where float64
+    probabilities do not underflow. At a time step where every entry is
+    below float64's range, where float64 has no possible state, the
+    float32 normalizer is approximate.
 
     Parameters
     ----------
@@ -313,7 +341,10 @@ def hmm_smoothed_marginals(transition_matrix, log_likelihoods, threshold=1e-8):
     NaN for a segment, the float32 marginals are those of ``hmm_smoother``
     in float64, up to rounding, on inputs where float64 probabilities do not
     underflow; where they do, ``hmm_smoother`` in float64 can return NaN and
-    the float32 marginals stay finite.
+    the float32 marginals stay finite, except where a state takes over
+    through transitions that are zero in float32 (exact zeros, or
+    subnormals on a backend that flushes them), where the backward pass can
+    find no route and the float32 marginals can be NaN as float64's are.
 
     Parameters
     ----------
@@ -484,10 +515,15 @@ def sample_hmm_stateseq_from_log_likelihoods(seed, transition_matrix, log_likeli
     raises entries below 1e-15 to 1e-15 while impossible states (through
     exact zeros in the transition matrix) stay impossible, and normalizes
     with a log-sum-exp; each prediction is a log-sum-exp over the previous
-    time step's states. Entries that would underflow to zero as
-    probabilities keep finite log values and are raised to the floor, as
-    they would be in float64, so that in float32 the draws are those of the
-    float64 arithmetic up to rounding. In float64, on inputs where the
+    time step's states. Entries that underflow to zero as float32
+    probabilities but not as float64 ones keep finite log values and are
+    raised to the floor, as they are in float64, and entries below float64's
+    range keep their unnormalized value rather than the floor, as float64
+    leaves them at zero (:py:func:`_hmm_log_filter`), so that in float32
+    the draws are those of the float64 arithmetic up to rounding wherever
+    that arithmetic keeps a possible state, except in rare cases where
+    several entries below float64's range together reach it through the
+    transitions. In float64, on inputs where the
     probability-space pass does not underflow, it draws the same states as
     that pass with the same key. The marginal log likelihood includes the
     floor, as dynamax's does.
