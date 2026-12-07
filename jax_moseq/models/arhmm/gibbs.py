@@ -193,12 +193,14 @@ def ar_params_use_refinement(dtype):
     """Whether the AR-parameter step refines its posterior for this precision.
 
     :py:func:`resample_ar_params` chooses its computation from the precision
-    of ``x``. In float32 it refines each state's posterior mean AR matrix
-    with passes over the state's frames and computes the inverse-Wishart
-    scale from the residuals, because a state's residual sum can be below
-    the resolution of its float32 sums of outer products, as in states made
-    of keypoints interpolated over long low-confidence stretches. In every
-    other precision it computes both from the sums.
+    of ``x``, as does the robust AR-HMM's
+    (``jax_moseq.models.robust_arhmm.gibbs.resample_ar_params``). In float32
+    it refines each state's posterior mean AR matrix with passes over the
+    state's frames and computes the inverse-Wishart scale from the residuals,
+    because a state's residual sum can be below the resolution of its float32
+    sums of outer products, as in states made of keypoints interpolated over
+    long low-confidence stretches. In every other precision it computes both
+    from the sums.
 
     Parameters
     ----------
@@ -262,8 +264,9 @@ def resample_ar_params(
     Q : jax array of shape (num_states, latent_dim, latent_dim)
         Autoregressive noise covariances.
     """
+    weights = mask[..., nlags:]
     Ab, Q, _ = _resample_ar_params(
-        seed, nlags, num_states, mask, x, z, nu_0, S_0, M_0, K_0
+        seed, nlags, num_states, x, z, weights, weights, nu_0, S_0, M_0, K_0
     )
     return Ab, Q
 
@@ -326,43 +329,63 @@ def resample_ar_params_with_passes(
         Passes over the frames each state took, each of which computes its
         residuals; 0 for every state in precisions other than float32.
     """
-    return _resample_ar_params(seed, nlags, num_states, mask, x, z, nu_0, S_0, M_0, K_0)
+    weights = mask[..., nlags:]
+    return _resample_ar_params(
+        seed, nlags, num_states, x, z, weights, weights, nu_0, S_0, M_0, K_0
+    )
 
 
-def _resample_ar_params(seed, nlags, num_states, mask, x, z, nu_0, S_0, M_0, K_0):
+def _resample_ar_params(
+    seed, nlags, num_states, x, z, weights, counted, nu_0, S_0, M_0, K_0
+):
+    """The draw of :py:func:`resample_ar_params_with_passes` from weighted
+    frames.
+
+    ``weights`` and ``counted``, of shape (..., T - nlags) like ``z``, are
+    each frame's weight in its state's sums of outer products and the amount
+    it adds to its state's frame count, which advances the inverse-Wishart's
+    degrees of freedom. For the Gaussian AR-HMM both are the mask. The robust
+    AR-HMM weights each frame by ``mask * tau`` and counts it once
+    (``jax_moseq.models.robust_arhmm.gibbs.resample_ar_params``).
+
+    Returns ``Ab``, ``Q`` and the refinement passes of each state.
+    """
     seeds = jr.split(seed, num_states)
 
-    # Per-state sufficient statistics: sums of the outer products of
-    # u = [x_in, x_out] over each state's frames. A segment at a time, and
-    # within it a chunk of frames at a time, the chunk's outer products are
-    # added into their states by one matrix product with its one-hot labels.
-    # So no (num_states, frames) array and nothing the length of a segment is
-    # formed, and the sums don't depend on the order of a GPU's atomic
-    # additions, as a scatter-add's do.
+    # Per-state sufficient statistics: sums of the weighted outer products
+    # of u = [x_in, x_out] over each state's frames, and each state's frame
+    # count. A segment at a time, and within it a chunk of frames at a time,
+    # the chunk's outer products are added into their states by one matrix
+    # product with its weighted one-hot labels. So no (num_states, frames)
+    # array and nothing the length of a segment is formed, and the sums
+    # don't depend on the order of a GPU's atomic additions, as a
+    # scatter-add's do.
     x = x.reshape(-1, *x.shape[-2:])
-    weights = mask[..., nlags:].reshape(x.shape[0], -1).astype(x.dtype)
+    weights = weights.reshape(x.shape[0], -1).astype(x.dtype)
+    counted = counted.reshape(x.shape[0], -1).astype(x.dtype)
     z = z.reshape(x.shape[0], -1)
     d_in = x.shape[-1] * nlags + 1
     dim = d_in + x.shape[-1]
 
     def add_chunk(sums, args):
-        u, weights, z = args
-        labels = jax.nn.one_hot(z, num_states, dtype=u.dtype) * weights[:, na]
+        u, weights, counted, z = args
+        one_hot = jax.nn.one_hot(z, num_states, dtype=u.dtype)
+        labels = one_hot * weights[:, na]
         outer = (u[:, :, na] * u[:, na, :]).reshape(-1, dim * dim)
         stats, counts = sums
         stats = stats + jnp.matmul(
             labels.T, outer, precision=jax.lax.Precision.HIGHEST
         )
-        return (stats, counts + labels.sum(0)), None
+        return (stats, counts + (one_hot * counted[:, na]).sum(0)), None
 
     def add_segment(sums, args):
-        x, weights, z = args
+        x, weights, counted, z = args
         u = jnp.concatenate([pad_affine(get_lags(x, nlags)), x[nlags:]], axis=-1)
-        chunks, _ = split_frames([u, weights, z])
+        chunks, _ = split_frames([u, weights, counted, z])
         return jax.lax.scan(add_chunk, sums, chunks)[0], None
 
     sums = (jnp.zeros((num_states, dim * dim), x.dtype), jnp.zeros(num_states, x.dtype))
-    (stats, counts), _ = jax.lax.scan(add_segment, sums, (x, weights, z))
+    (stats, counts), _ = jax.lax.scan(add_segment, sums, (x, weights, counted, z))
     stats = stats.reshape(num_states, dim, dim)
     S_out_out = stats[:, d_in:, d_in:]
     S_out_in = stats[:, d_in:, :d_in]
@@ -385,7 +408,10 @@ def _refined_regression_params(
     nu_0, S_0, M_0, K_0,
 ):
     """The float32 draw of :py:func:`resample_ar_params_with_passes`, from the
-    reshaped segments and the per-state sums."""
+    reshaped segments, each frame's weight, the per-state sums of weighted
+    outer products and the per-state frame counts. The residual sums are
+    weighted as the sums are; the counts set the inverse-Wishart's degrees of
+    freedom."""
     latent_dim = x.shape[-1]
     d_in = latent_dim * nlags + 1
     def posterior(args):
