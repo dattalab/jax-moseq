@@ -6,16 +6,16 @@ from functools import partial
 
 from dynamax.hidden_markov_model.inference import hmm_posterior_mode
 
-from jax_moseq.utils import pad_affine, psd_inv, psd_solve, nan_check, mixed_map
+from jax_moseq.utils import nan_check, mixed_map
 from jax_moseq.utils import convert_data_precision
 from jax_moseq.utils.distributions import (
     hmm_smoothed_marginals,
-    sample_mniw,
     sample_hmm_stateseq,
 )
-from jax_moseq.utils.autoregression import get_lags, get_nlags
+from jax_moseq.utils.autoregression import get_nlags
 from jax_moseq.utils.transitions import resample_hdp_transitions
 
+from jax_moseq.models.arhmm.gibbs import _resample_ar_params
 from jax_moseq.models.robust_arhmm.log_prob import (
     nu_log_posterior,
     robust_ar_log_likelihood,
@@ -161,47 +161,99 @@ def resample_ar_params(
 ):
     """Resample ``Ab`` and ``Q`` from precision-weighted sufficient statistics.
 
-    Identical to the Gaussian update except that each frame's contribution is
-    weighted by its sampled precision ``tau``, which is what turns the
-    multivariate-t observation model into a conditionally Gaussian one.
+    The Gaussian AR-HMM's step
+    (``jax_moseq.models.arhmm.gibbs.resample_ar_params``) with each frame's
+    contribution to its state's sums weighted by its sampled precision
+    ``tau``, which is what turns the multivariate-t observation model into a
+    conditionally Gaussian one. The degrees of freedom advance by the number
+    of frames each state labels, not by the sum of their weights, matching
+    ``RobustRegression._get_scaled_statistics``, which returns the raw count
+    ``n`` alongside the weighted moments.
+
+    As in the Gaussian step, the precision of ``x`` selects the computation
+    (``jax_moseq.models.arhmm.gibbs.ar_params_use_refinement``). In float32
+    each state's posterior mean AR matrix is refined with passes over its
+    frames and the inverse-Wishart scale is computed from the weighted
+    residuals (:py:func:`resample_ar_params_with_passes`); in any other
+    precision both are computed from the per-state sums. The sums are formed
+    a chunk of frames at a time, so no (num_states, frames) array is held.
+
+    Parameters
+    ----------
+    seed : jr.PRNGKey
+        JAX random seed.
+    nlags : int
+        Number of autoregressive lags.
+    num_states : int
+        Max number of HMM states.
+    mask : jax array of shape (N, T)
+        Binary indicator for valid frames.
+    x : jax array of shape (N, T, latent_dim)
+        Latent trajectories.
+    z : jax array of shape (N, T - n_lags)
+        Discrete state sequences.
+    tau : jax array of shape (N, T - n_lags)
+        Per-frame precisions of the scale-mixture representation.
+    nu_0 : int
+        Inverse-Wishart degrees of freedom parameter for Q.
+    S_0 : jax array of shape (latent_dim, latent_dim)
+        Inverse-Wishart scale parameter for Q.
+    M_0 : jax array of shape (latent_dim, ar_dim)
+        Matrix normal expectation for Ab.
+    K_0 : jax array of shape (ar_dim, ar_dim)
+        Matrix normal column scale parameter for Ab.
+    **kwargs : dict
+        Overflow, for convenience.
+
+    Returns
+    ------
+    Ab : jax array of shape (num_states, latent_dim, ar_dim)
+        Autoregressive transforms.
+    Q : jax array of shape (num_states, latent_dim, latent_dim)
+        Autoregressive noise covariances.
     """
-    seeds = jr.split(seed, num_states)
-
-    weights = mask[..., nlags:] * tau
-    masks = weights.reshape(1, -1) * jnp.eye(num_states)[:, z.reshape(-1)]
-    x_in = pad_affine(get_lags(x, nlags)).reshape(-1, nlags * x.shape[-1] + 1)
-    x_out = x[..., nlags:, :].reshape(-1, x.shape[-1])
-
-    map_fun = partial(_resample_regression_params, x_in, x_out, nu_0, S_0, M_0, K_0)
-    Ab, Q = jax.lax.map(map_fun, (seeds, masks))
+    Ab, Q, _ = _tau_weighted_ar_params(
+        seed, nlags, num_states, mask, x, z, tau, nu_0, S_0, M_0, K_0
+    )
     return Ab, Q
 
 
-@nan_check
-@jax.jit
-def _resample_regression_params(x_in, x_out, nu_0, S_0, M_0, K_0, args):
-    """Matrix-normal inverse-Wishart update under precision weights.
+@partial(jax.jit, static_argnames=("num_states", "nlags"))
+def resample_ar_params_with_passes(
+    seed, *, nlags, num_states, mask, x, z, tau, nu_0, S_0, M_0, K_0, **kwargs
+):
+    """Resample ``Ab`` and ``Q``, and return the number of refinement passes
+    each state took.
 
-    ``mask`` here carries ``tau`` rather than a zero/one indicator, so the
-    sufficient statistics are the precision-weighted ones. The degrees of
-    freedom advance by the number of contributing frames, not by the sum of
-    their weights, matching ``RobustRegression._get_scaled_statistics``, which
-    returns the raw count ``n`` alongside the weighted moments.
+    Draws what :py:func:`resample_ar_params` draws. The passes are those of
+    the Gaussian step
+    (``jax_moseq.models.arhmm.gibbs.resample_ar_params_with_passes``), taken
+    over the ``tau``-weighted frames.
+
+    Parameters are those of :py:func:`resample_ar_params`.
+
+    Returns
+    ------
+    Ab : jax array of shape (num_states, latent_dim, ar_dim)
+        Autoregressive transforms.
+    Q : jax array of shape (num_states, latent_dim, latent_dim)
+        Autoregressive noise covariances.
+    passes : jax array of shape (num_states,)
+        Passes over the frames each state took, each of which computes its
+        residuals; 0 for every state in precisions other than float32.
     """
-    seed, weights = args
+    return _tau_weighted_ar_params(
+        seed, nlags, num_states, mask, x, z, tau, nu_0, S_0, M_0, K_0
+    )
 
-    S_out_out = jnp.einsum("ti,tj,t->ij", x_out, x_out, weights)
-    S_out_in = jnp.einsum("ti,tj,t->ij", x_out, x_in, weights)
-    S_in_in = jnp.einsum("ti,tj,t->ij", x_in, x_in, weights)
 
-    K_0_inv = psd_inv(K_0)
-    K_n_inv = K_0_inv + S_in_in
-
-    K_n = psd_inv(K_n_inv)
-    M_n = psd_solve(K_n_inv.T, K_0_inv @ M_0.T + S_out_in.T).T
-
-    S_n = S_0 + S_out_out + (M_0 @ K_0_inv @ M_0.T - M_n @ K_n_inv @ M_n.T)
-    return sample_mniw(seed, nu_0 + (weights > 0).sum(), S_n, M_n, K_n)
+def _tau_weighted_ar_params(seed, nlags, num_states, mask, x, z, tau, nu_0, S_0, M_0, K_0):
+    # a frame weighs mask * tau in its state's sums and counts once if that
+    # weight is positive, so a masked frame adds nothing to either
+    weights = mask[..., nlags:] * tau
+    return _resample_ar_params(
+        seed, nlags, num_states, x, z, weights, weights > 0, nu_0, S_0, M_0, K_0
+    )
 
 
 @partial(jax.jit, static_argnames=("num_steps",))
