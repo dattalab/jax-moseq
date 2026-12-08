@@ -21,7 +21,7 @@ from jax_moseq.models.keypoint_slds import (
 )
 
 from jax_moseq.utils.distributions import hmm_smoothed_marginals, sample_hmm_stateseq
-from jax_moseq.utils.kalman import extended_kalman_sample
+from jax_moseq.utils.kalman import extended_kalman_sample, kalman_sample
 
 from dynamax.nonlinear_gaussian_ssm import ParamsNLGSSM
 
@@ -180,11 +180,18 @@ def perturb_heading_and_centroid(
     seed, mask, Y, Y_bar, obs_variance, delta_h, sigmasq_h, delta_v, sigmasq_v
 ):
     """
-    Use an extended Kalman filter to perturb the heading and centroid
-    based on their posterior distribution. The dynamics are given by
+    Draw the heading and centroid of one segment jointly from an extended
+    Kalman approximation to their posterior. The dynamics are given by
 
     h[t] = h[t-1] + delta_h[z_t] + N(0, sigmasq_h[z_t])
-    v[t] = v[t-1] + R(h[t-1])^T delta_v[z_t] + N(0, sigmasq_v[z_t] I_2)
+    v[t] = v[t-1] + R(h[t-1]) delta_v[z_t] + N(0, sigmasq_v[z_t] I_2)
+
+    The keypoints depend on the heading through a rotation, and the filter
+    linearizes that dependence around each frame's predicted heading, so
+    the draw is from an approximation to the posterior rather than the
+    posterior itself. :py:func:`resample_heading_and_centroid` keeps the
+    heading and draws the centroid again given it with
+    :py:func:`resample_centroid_given_heading`.
 
     The draw is :py:func:`jax_moseq.utils.kalman.extended_kalman_sample`,
     which conditions in Joseph form with the gain computed in information
@@ -234,6 +241,109 @@ def perturb_heading_and_centroid(
     return h, v
 
 
+def resample_centroid_given_heading(
+    seed,
+    mask,
+    Y,
+    Y_bar,
+    obs_variance,
+    h,
+    delta_v,
+    sigmasq_v,
+    parallel_message_passing=True,
+):
+    """
+    Draw the centroid from its conditional distribution given the heading.
+
+    Given the heading, the centroid follows a linear-Gaussian model,
+
+    v[t+1] = v[t] + R(h[t]) delta_v[t] + N(0, sigmasq_v[t] I_2)
+    Y[t, j] = R(h[t]) Y_bar[t, j] + v[t] + N(0, obs_variance[t, j] I_2)
+
+    with v[0] ~ N(mean of Y[0], 1e4 I_2), and the draw is exact, by Kalman
+    filtering and backward sampling
+    (:py:func:`jax_moseq.utils.kalman.kalman_sample`). The keypoints of each
+    frame enter through their precision-weighted mean of
+    Y[t, j] - R(h[t]) Y_bar[t, j], which carries the same information about
+    v[t]. Masked frames follow :py:func:`perturb_heading_and_centroid`: their
+    keypoints have variance 1e-2, a step out of a masked frame has no drift
+    and a step into one has variance 1e8, so the masked frames at the end of
+    a segment do not inform the frames before them.
+
+    Parameters
+    ----------
+    seed : jr.PRNGKey
+        JAX random seed.
+    mask : jax array of shape (N, T)
+        Mask of valid observations.
+    Y : jax array of shape (N, T, k, 2)
+        Keypoint observations.
+    Y_bar : jax array of shape (N, T, k, 2)
+        Aligned keypoints, before rotation and translation.
+    obs_variance : jax array of shape (N, T, k)
+        Variance of each keypoint's observation noise.
+    h : jax array of shape (N, T)
+        Heading angles.
+    delta_v : jax array of shape (N, T - 1, 2)
+        Mean centroid change of each step, in the frame of the heading at
+        the step's start.
+    sigmasq_v : jax array of shape (N, T - 1)
+        Variance of each step's centroid change.
+    parallel_message_passing : bool, default=True
+        Use associative scan for Kalman sampling, which is faster on
+        a GPU but has a significantly longer jit time.
+
+    Returns
+    ------
+    v : jax array of shape (N, T, 2)
+        Centroid positions.
+    """
+    num_steps = mask.shape[-1] - 1
+    eye = jnp.eye(2, dtype=Y.dtype)
+
+    variance = jnp.where(mask[..., na] > 0, obs_variance, 1e-2)
+    gammasq = 1 / (1 / variance).sum(-1)
+    mu = jnp.einsum(
+        "...tkd,...tk->...td", Y - apply_rotation(Y_bar, h), gammasq[..., na] / variance
+    )
+    Rs = jnp.repeat(gammasq[..., na], 2, axis=-1)
+
+    rotations = angle_to_rotation_matrix(h[..., :-1], 2).astype(Y.dtype)
+    drift = jnp.einsum("...ij,...j->...i", rotations, delta_v)
+    drift *= mask[..., :-1, na]
+    step_variance = jnp.where(mask[..., 1:] > 0, sigmasq_v, 1e8)
+    Q = step_variance[..., na, na] * eye
+
+    # each step gets its own dynamics, so the masking is in A, B and Q
+    # rather than in kalman_sample's masked parameters
+    zs = jnp.arange(num_steps)
+    A = jnp.broadcast_to(eye, (num_steps, 2, 2))
+    m0 = Y[..., 0, :, :].mean(-2)
+    S0 = eye * 1e4
+    unmasked = jnp.ones(mask.shape[-1], dtype=bool)
+    unused_masked_dynamics = {"weights": eye, "bias": jnp.zeros(2, Y.dtype), "cov": eye}
+    unused_masked_obs_noise = jnp.ones(2, Y.dtype)
+
+    seeds = jr.split(seed, mask.shape[0])
+    in_axes = (0, 0, na, na, 0, na, na, 0, 0, na, na, 0, na, na)
+    return jax.vmap(partial(kalman_sample, parallel=parallel_message_passing), in_axes)(
+        seeds,
+        mu,
+        unmasked,
+        zs,
+        m0,
+        S0,
+        A,
+        drift,
+        Q,
+        eye,
+        jnp.zeros(2, Y.dtype),
+        Rs,
+        unused_masked_dynamics,
+        unused_masked_obs_noise,
+    )
+
+
 @partial(jax.jit, static_argnames=("parallel_message_passing",))
 def resample_heading_and_centroid(
     seed,
@@ -254,6 +364,16 @@ def resample_heading_and_centroid(
 ):
     """
     Resample centroids `v` and heading angles `h`.
+
+    The heading is drawn with an extended Kalman sampler for the heading
+    and centroid jointly (:py:func:`perturb_heading_and_centroid`), which
+    linearizes the rotation of the keypoints, so the heading is a draw from
+    an approximation to its posterior. The centroid that sampler draws
+    alongside is discarded, and the centroid is drawn from its exact
+    conditional given the heading
+    (:py:func:`resample_centroid_given_heading`). For 3D keypoints, the
+    height is drawn given the heading with
+    :py:func:`jax_moseq.models.keypoint_slds.resample_location`.
 
     Parameters
     ----------
@@ -284,9 +404,9 @@ def resample_heading_and_centroid(
     sigmasq_height : float, default=1
         Variance of height change on each step.
     parallel_message_passing : bool, default=True
-        Use associative scan for Kalman sampling, which is faster on
-        a GPU but has a significantly longer jit time. A Python bool,
-        since it selects the compiled program.
+        Use associative scan for the Kalman sampling of the centroid,
+        which is faster on a GPU but has a significantly longer jit time.
+        A Python bool, since it selects the compiled program.
     **kwargs : dict
         Overflow, for convenience.
 
@@ -305,9 +425,9 @@ def resample_heading_and_centroid(
     obs_variance = sigmasq * s
     Y_bar = estimate_aligned(x, Cd, Y.shape[-2])[..., :2]
 
-    # perturb the MAP estimate using an extended Kalman sampler
+    # draw the heading with an extended Kalman sampler
     seeds = jr.split(seed, Y.shape[0])
-    h, v = jax.vmap(perturb_heading_and_centroid)(
+    h, _ = jax.vmap(perturb_heading_and_centroid)(
         seeds,
         mask,
         Y[..., :2],
@@ -317,6 +437,19 @@ def resample_heading_and_centroid(
         sigmasq_h[z],
         delta_v[z],
         sigmasq_v[z],
+    )
+
+    # draw the centroid given the heading
+    v = resample_centroid_given_heading(
+        jr.fold_in(seed, 1),
+        mask,
+        Y[..., :2],
+        Y_bar,
+        obs_variance,
+        h,
+        delta_v[z],
+        sigmasq_v[z],
+        parallel_message_passing=parallel_message_passing,
     )
 
     # if the keypoints are 3D, then resample the height

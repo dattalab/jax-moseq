@@ -15,6 +15,9 @@
 - In float64, ``extended_kalman_filter`` and ``extended_kalman_sample`` agree
   with dynamax's extended Kalman filter and sampler, once dynamax's 1e-9
   diagonal boost is removed, on the heading-and-centroid step's own models.
+- Given the heading, the heading-and-centroid step draws the centroid from
+  the same Gaussian as a dense computation of its conditional distribution,
+  in float32 and float64 and with either Kalman sampler.
 """
 
 from functools import partial
@@ -312,3 +315,130 @@ def test_extended_kalman_filter_and_sampler_agree_with_dynamax_in_float64(data_a
         for frames, atol in [(unmasked, 1e-9), (~unmasked, 1e-5)]:
             for ours, theirs in pairs:
                 np.testing.assert_allclose(np.asarray(ours)[frames], np.asarray(theirs)[frames], rtol=0, atol=atol)
+
+
+def centroid_given_heading_problem():
+    """Three segments of 16 frames of a body of four keypoints that turns
+    about 0.3 radians a frame while it moves about 3 pixels a frame, 200
+    pixels from the origin, in three discrete states with different
+    centroid steps. The last 5 frames of the third segment are masked and
+    their keypoints zero, as kpms pads the last segment of a recording."""
+    n, t, k, latent_dim = 3, 16, 4, 2
+    rng = np.random.default_rng(1)
+    Cd = 3 * rng.standard_normal(((k - 1) * 2, latent_dim + 1))
+    x = rng.standard_normal((n, t, latent_dim))
+    z = rng.integers(0, 3, (n, t - NLAGS))
+    zp = np.concatenate([np.repeat(z[:, :1], NLAGS - 1, 1), z], 1)
+    delta_v = np.array([[3.0, 0.0], [0.0, 2.0], [-2.0, 1.0]])
+    sigmasq_v = np.array([0.5, 1.0, 2.0])
+    sigmasq = np.array([0.5, 1.0, 1.5, 2.0])
+    s = rng.uniform(0.5, 2, (n, t, k))
+    h = rng.uniform(-np.pi, np.pi, (n, 1)) + 0.3 * rng.standard_normal((n, t)).cumsum(1)
+    rot = np.stack([np.cos(h), -np.sin(h), np.sin(h), np.cos(h)], -1).reshape(n, t, 2, 2)
+    v = np.zeros((n, t, 2))
+    v[:, 0] = 200 + rng.standard_normal((n, 2))
+    for i in range(1, t):
+        step = np.einsum("nij,nj->ni", rot[:, i - 1], delta_v[zp[:, i - 1]])
+        v[:, i] = v[:, i - 1] + step + np.sqrt(sigmasq_v[zp[:, i - 1]])[:, None] * rng.standard_normal((n, 2))
+    Y_bar = np.asarray(keypoint_slds.estimate_aligned(jnp.asarray(x), jnp.asarray(Cd), k))
+    noise = np.sqrt(sigmasq * s)[..., None] * rng.standard_normal((n, t, k, 2))
+    Y = np.einsum("ntij,ntkj->ntki", rot, Y_bar) + v[:, :, None] + noise
+    mask = np.ones((n, t))
+    mask[2, t - 5 :] = 0
+    Y[mask == 0] = 0
+    inputs = dict(
+        mask=mask, Y=Y, x=x, z=z, s=s, Cd=Cd, sigmasq=sigmasq,
+        delta_h=np.zeros(3), sigmasq_h=np.full(3, 0.1),
+        delta_v=delta_v, sigmasq_v=sigmasq_v,
+    )
+    return inputs, h
+
+
+def dense_centroid_posterior(inputs, h):
+    """Mean and covariance of each segment's centroid given the heading,
+    from the precision matrix of all 2T coordinates at once. Each frame's
+    keypoints Y[t, j] ~ N(R(h[t]) Y_bar[t, j] + v[t], sigmasq[j] s[t, j] I),
+    with variance 1e-2 on masked frames; each step
+    v[t+1] - v[t] ~ N(R(h[t]) delta_v[zp[t]], sigmasq_v[zp[t]] I), with no
+    drift out of a masked frame and variance 1e8 into one; and
+    v[0] ~ N(mean of Y[0], 1e4 I). zp is z with its first state repeated
+    for the first NLAGS - 1 steps."""
+    mask, Y, z = inputs["mask"], inputs["Y"], inputs["z"]
+    n, t, k, _ = Y.shape
+    zp = np.concatenate([np.repeat(z[:, :1], NLAGS - 1, 1), z], 1)
+    Y_bar = np.asarray(keypoint_slds.estimate_aligned(jnp.asarray(inputs["x"]), jnp.asarray(inputs["Cd"]), k))
+    variance = np.where(mask[..., None] > 0, inputs["sigmasq"] * inputs["s"], 1e-2)
+    I = np.eye(2)
+    means, covs = [], []
+    for i in range(n):
+        J = np.zeros((2 * t, 2 * t))
+        b = np.zeros(2 * t)
+        J[:2, :2] += I / 1e4
+        b[:2] += Y[i, 0].mean(0) / 1e4
+        for f in range(t):
+            R = np.array([[np.cos(h[i, f]), -np.sin(h[i, f])], [np.sin(h[i, f]), np.cos(h[i, f])]])
+            residual = Y[i, f] - Y_bar[i, f] @ R.T
+            J[2 * f : 2 * f + 2, 2 * f : 2 * f + 2] += I * (1 / variance[i, f]).sum()
+            b[2 * f : 2 * f + 2] += (residual / variance[i, f][:, None]).sum(0)
+            if f == t - 1:
+                continue
+            drift = R @ inputs["delta_v"][zp[i, f]] * mask[i, f]
+            q = inputs["sigmasq_v"][zp[i, f]] if mask[i, f + 1] else 1e8
+            a, c = slice(2 * f, 2 * f + 2), slice(2 * f + 2, 2 * f + 4)
+            J[a, a] += I / q
+            J[c, c] += I / q
+            J[a, c] -= I / q
+            J[c, a] -= I / q
+            b[c] += drift / q
+            b[a] -= drift / q
+        cov = np.linalg.inv(J)
+        means.append(cov @ b)
+        covs.append(cov)
+    return np.stack(means), np.stack(covs)
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["serial", "parallel"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_centroid_given_heading_matches_dense_gaussian(monkeypatch, dtype, parallel):
+    """The heading-and-centroid step, with its extended Kalman sampler
+    replaced by a fixed heading, draws the centroid from the Gaussian that
+    dense_centroid_posterior computes. 20,000 draws of each segment's 32
+    centroid coordinates, whitened with the dense covariance, have mean 0
+    and identity covariance to within 5 and 6 standard errors."""
+    inputs, h = centroid_given_heading_problem()
+    n, t = inputs["mask"].shape
+    num_draws = 20000
+
+    def fixed_heading(seed, mask, Y, *args):
+        # the heading of a segment, picked out by its keypoints
+        row = jnp.argmin(jnp.abs(jnp.asarray(inputs["Y"][:, 0, 0, 0], Y.dtype) - Y[0, 0, 0]))
+        return jnp.asarray(h, Y.dtype)[row], jnp.zeros((len(mask), 2), Y.dtype)
+
+    monkeypatch.setattr(gibbs, "perturb_heading_and_centroid", fixed_heading)
+    gibbs.resample_heading_and_centroid.clear_cache()
+    try:
+        with jax.enable_x64(dtype == "float64"):
+            cast = {k: jnp.asarray(v, jnp.int32 if k == "z" else dtype) for k, v in inputs.items()}
+
+            @jax.jit
+            def draw(seed):
+                h_out, v = gibbs.resample_heading_and_centroid(
+                    seed, **cast, parallel_message_passing=parallel
+                )
+                return h_out, v
+
+            h_out, v = jax.vmap(draw)(jr.split(jr.PRNGKey(0), num_draws))
+            assert v.dtype == dtype
+            h_out, v = np.asarray(h_out, np.float64), np.asarray(v, np.float64)
+    finally:
+        gibbs.resample_heading_and_centroid.clear_cache()
+
+    np.testing.assert_allclose(h_out[0], h, atol=1e-6)
+    means, covs = dense_centroid_posterior(inputs, h)
+    for i in range(n):
+        chol = np.linalg.cholesky(covs[i])
+        white = np.linalg.solve(chol, (v[:, i].reshape(num_draws, -1) - means[i]).T).T
+        mean = white.mean(0)
+        cov = np.cov(white, rowvar=False)
+        assert np.abs(mean).max() < 5 / np.sqrt(num_draws)
+        assert np.abs(cov - np.eye(2 * t)).max() < 6 * np.sqrt(2 / num_draws)
