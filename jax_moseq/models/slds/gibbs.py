@@ -232,16 +232,22 @@ def resample_obs_variance(seed, Y, mask, x, s, Cd, nu_sigma, sigmasq_0, **kwargs
         Unscaled noise.
     """
     sqerr = compute_squared_error(Y, x, Cd, mask)
-    return resample_obs_variance_from_sqerr(seed, sqerr, mask, s, nu_sigma, sigmasq_0)
+    return resample_obs_variance_from_sqerr(
+        seed, sqerr, mask, s, nu_sigma, sigmasq_0, d=1
+    )
 
 
-@jax.jit
+@partial(jax.jit, static_argnames="d")
 def resample_obs_variance_from_sqerr(
-    seed, sqerr, mask, s, nu_sigma, sigmasq_0, **kwargs
+    seed, sqerr, mask, s, nu_sigma, sigmasq_0, d, **kwargs
 ):
     """
     Resample the observation variance `sigmasq` using the
     squared error between predicted and true observations.
+
+    Each element of `sqerr` sums the squared errors of `d` coordinates
+    that share one variance, so each valid frame adds `d` degrees of
+    freedom to the posterior of each variance.
 
     Parameters
     ----------
@@ -257,6 +263,9 @@ def resample_obs_variance_from_sqerr(
         Chi-squared degrees of freedom in sigmasq.
     sigmasq_0 : float
         Scaled inverse chi-squared scaling parameter for sigmasq.
+    d : int
+        Number of coordinates summed in each element of `sqerr`: the
+        keypoint dimension (2 or 3) in the keypoint models, 1 in the SLDS.
     **kwargs : dict
         Overflow, for convenience.
 
@@ -265,7 +274,7 @@ def resample_obs_variance_from_sqerr(
     sigmasq : jax_array of shape obs_dim
         Unscaled noise.
     """
-    degs = nu_sigma + 3 * mask.sum()
+    degs = nu_sigma + d * mask.sum()
 
     k = sqerr.shape[-1]
     S_y = (sqerr / s).reshape(-1, k).sum(0)  # (..., k) -> k
@@ -303,14 +312,18 @@ def resample_scales(seed, Y, x, Cd, sigmasq, nu_s, s_0, **kwargs):
         Noise scales.
     """
     sqerr = compute_squared_error(Y, x, Cd)
-    return resample_scales_from_sqerr(seed, sqerr, sigmasq, nu_s, s_0)
+    return resample_scales_from_sqerr(seed, sqerr, sigmasq, nu_s, s_0, d=1)
 
 
-@jax.jit
-def resample_scales_from_sqerr(seed, sqerr, sigmasq, nu_s, s_0, **kwargs):
+@partial(jax.jit, static_argnames="d")
+def resample_scales_from_sqerr(seed, sqerr, sigmasq, nu_s, s_0, d, **kwargs):
     """
     Resample the scale values `s` using the squared
     error between predicted and true observations.
+
+    Each element of `sqerr` sums the squared errors of `d` coordinates
+    that share one scale, so each scale's posterior has `nu_s + d`
+    degrees of freedom.
 
     Parameters
     ----------
@@ -324,6 +337,9 @@ def resample_scales_from_sqerr(seed, sqerr, sigmasq, nu_s, s_0, **kwargs):
         Chi-squared degrees of freedom in noise prior.
     s_0 : scalar or jax array broadcastable to `Y`
         Prior on noise scale.
+    d : int
+        Number of coordinates summed in each element of `sqerr`: the
+        keypoint dimension (2 or 3) in the keypoint models, 1 in the SLDS.
     **kwargs : dict
         Overflow, for convenience.
 
@@ -332,7 +348,7 @@ def resample_scales_from_sqerr(seed, sqerr, sigmasq, nu_s, s_0, **kwargs):
     s : jax array of shape (N, T, obs_dim)
         Per observation noise scales.
     """
-    degs = nu_s + 3
+    degs = nu_s + d
     variance = sqerr / sigmasq + s_0 * nu_s
     return _resample_spread(seed, degs, variance)
 
