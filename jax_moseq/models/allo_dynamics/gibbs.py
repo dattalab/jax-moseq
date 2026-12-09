@@ -37,9 +37,46 @@ def compute_delta_heading_centroid(h, v):
     return dh, dv
 
 
+def sample_normal_inverse_gamma(seed, mu, lam, alpha, beta, shape=()):
+    """
+    Draw a mean and a variance from a normal-inverse-gamma distribution.
+
+    The variance is drawn from InvGamma(alpha, beta) and, given it, each
+    entry of the mean independently from N(mu, variance / lam). The two
+    draws use separate keys split from ``seed``.
+
+    Parameters
+    ----------
+    seed : jr.PRNGKey
+        JAX random seed.
+    mu : float or jax array of shape ``shape``
+        Mean of the mean.
+    lam : float
+        Number of pseudo-observations behind ``mu``: the mean's variance
+        is the drawn variance divided by ``lam``.
+    alpha, beta : floats
+        Shape and scale of the inverse-gamma distribution of the variance.
+    shape : tuple, default=()
+        Shape of the mean.
+
+    Returns
+    -------
+    mean : jax array of shape ``shape``
+    variance : jax array of shape ()
+    """
+    seed_variance, seed_mean = jr.split(seed)
+    variance = sample_inv_gamma(seed_variance, alpha, beta)
+    mean = jr.normal(seed_mean, shape) * jnp.sqrt(variance / lam) + mu
+    return mean, variance
+
+
 def resample_heading_dynamics(seed, mask, dh, alpha0_h, beta0_h, lambda0_h):
     """
     Resample heading dynamics parameters for one state.
+
+    The mean and variance of the state's heading change are drawn from
+    their normal-inverse-gamma posterior given the changes ``mask``
+    selects, with prior mean 0 (:py:func:`sample_normal_inverse_gamma`).
     """
     n = mask.sum()
     dh_mean = ((dh * mask).sum() + 1e-6) / (n + 1e-6)
@@ -54,14 +91,20 @@ def resample_heading_dynamics(seed, mask, dh, alpha0_h, beta0_h, lambda0_h):
         + n * lambda0_h * dh_mean**2 / (2 * (lambda0_h + n))
     )
 
-    sigmasq_h = sample_inv_gamma(seed, alpha_post, beta_post)
-    delta_h = jr.normal(seed) * sigmasq_h / lambda_post + mu_post
+    delta_h, sigmasq_h = sample_normal_inverse_gamma(
+        seed, mu_post, lambda_post, alpha_post, beta_post
+    )
     return delta_h, sigmasq_h
 
 
 def resample_centroid_dynamics(seed, mask, dv, alpha0_v, beta0_v, lambda0_v):
     """
     Resample centroid dynamics parameters for one state.
+
+    The mean (2D) and variance (shared by both coordinates) of the state's
+    centroid step are drawn from their normal-inverse-gamma posterior given
+    the steps ``mask`` selects, with prior mean 0
+    (:py:func:`sample_normal_inverse_gamma`).
     """
     n = mask.sum()
     dv_mean = ((dv * mask[..., na]).sum(0) + 1e-6) / (n + 1e-6)
@@ -76,8 +119,9 @@ def resample_centroid_dynamics(seed, mask, dv, alpha0_v, beta0_v, lambda0_v):
         + n * lambda0_v * (dv_mean**2).sum() / (2 * (lambda0_v + n))
     )
 
-    sigmasq_v = sample_inv_gamma(seed, alpha_post, beta_post)
-    delta_v = jr.normal(seed, (2,)) * sigmasq_v / lambda_post + mu_post
+    delta_v, sigmasq_v = sample_normal_inverse_gamma(
+        seed, mu_post, lambda_post, alpha_post, beta_post, shape=(2,)
+    )
     return delta_v, sigmasq_v
 
 
