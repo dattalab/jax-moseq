@@ -7,7 +7,10 @@
   keypoints otherwise.
 - ``resample_discrete_stateseqs`` draws the same states as TFP's per-state AR
   log likelihoods plus the heading and centroid log likelihoods, followed by
-  the sampler.
+  the sampler; it draws the same states as jax-moseq 0.3.14, which computed
+  the heading and centroid log likelihoods of every segment at once, in
+  float32 and float64; and its compiled memory holds one (frames, states)
+  array of log likelihoods where 0.3.14's held three.
 - The heading-and-centroid step stays finite in float32 at each segment's
   first frame, where its initial variance of 1e4 meets keypoints tens of
   pixels apart, and on masked frames, where its dynamics variance of 1e8
@@ -35,7 +38,7 @@ from jax_moseq.models import allo_dynamics, allo_keypoint_slds, keypoint_slds  #
 from jax_moseq.models.allo_keypoint_slds import gibbs  # noqa: E402
 from jax_moseq.models.keypoint_slds.alignment import center_embedding  # noqa: E402
 from jax_moseq.utils import kalman  # noqa: E402
-from jax_moseq.utils.autoregression import ar_log_likelihood  # noqa: E402
+from jax_moseq.utils.autoregression import ar_log_likelihood, ar_log_likelihoods  # noqa: E402
 from jax_moseq.utils.distributions import sample_hmm_stateseq  # noqa: E402
 
 na = jnp.newaxis
@@ -184,6 +187,92 @@ def test_resample_discrete_stateseqs_draws_as_per_state_computation(data_and_mod
     )
     assert z.shape == (N_SEGMENTS, T - NLAGS)
     np.testing.assert_array_equal(z, expected)
+
+
+def stateseqs_0_3_14(seed, x, h, v, mask, Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v, pi, **kwargs):
+    """jax-moseq 0.3.14's resample_discrete_stateseqs: the heading and
+    centroid log likelihoods of every segment at once, the AR log
+    likelihoods one segment at a time, their sum, then the sampler with the
+    mask."""
+    nlags = Ab.shape[-1] // Ab.shape[-2]
+    ll_fun = jax.vmap(partial(allo_dynamics.allo_log_likelihood, h, v[..., :2]))
+    lls = jnp.moveaxis(ll_fun(delta_h, sigmasq_h, delta_v, sigmasq_v)[..., nlags - 1 :], 0, -1)
+    lls = lls + jax.lax.map(lambda x: ar_log_likelihoods(x, Ab, Q), x)
+    _, z = jax.vmap(sample_hmm_stateseq, in_axes=(0, na, 0, 0))(
+        jr.split(seed, mask.shape[0]), pi, lls, mask.astype(float)[:, nlags:]
+    )
+    return z
+
+
+def in_precision(tree, dtype):
+    """Floating-point arrays of ``tree`` in ``dtype``, integer arrays in the
+    matching integer type; Python scalars (the hyperparameters) and
+    unsigned arrays (the seed) as they are, as keypoint-moseq converts
+    models."""
+    integer = jnp.int64 if dtype == "float64" else jnp.int32
+
+    def cast(x):
+        if not isinstance(x, (np.ndarray, jax.Array)):
+            return x
+        x = jnp.asarray(x)
+        if jnp.issubdtype(x.dtype, jnp.floating):
+            return x.astype(dtype)
+        if jnp.issubdtype(x.dtype, jnp.signedinteger):
+            return x.astype(integer)
+        return x
+
+    return jax.tree_util.tree_map(cast, tree)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_resample_discrete_stateseqs_draws_what_0_3_14_drew(data_and_model, dtype):
+    """Same keys and inputs: the same states on every frame, masked frames
+    included, after a few AR-HMM iterations so the states differ."""
+    data, model = data_and_model
+    with jax.enable_x64(dtype == "float64"):
+        data, model = in_precision((data, model), dtype)
+        for _ in range(3):
+            model = allo_keypoint_slds.resample_model(data, **model, ar_only=True)
+        args = dict(**data, **model["states"], **model["params"])
+        for i in range(3):
+            seed = jr.PRNGKey(20 + i)
+            z = allo_keypoint_slds.resample_discrete_stateseqs(seed, **args)
+            expected = jax.jit(stateseqs_0_3_14)(seed, **args)
+            assert z.shape == (N_SEGMENTS, T - NLAGS)
+            np.testing.assert_array_equal(z, expected)
+    assert len(np.unique(np.asarray(z))) > 1
+
+
+def test_resample_discrete_stateseqs_holds_one_array_of_log_likelihoods():
+    """XLA's memory analysis at 50 states and 40 segments of 2,000 frames,
+    float32: the step's temporaries are less than 1.5 (frames, states)
+    arrays of log likelihoods; 0.3.14's were more than 2.5."""
+    rng = np.random.default_rng(11)
+    n, t, num_states, latent_dim = 40, 2000, 50, LATENT_DIM
+    with jax.enable_x64(False):
+        args = in_precision(dict(
+            x=rng.standard_normal((n, t, latent_dim)),
+            h=rng.standard_normal((n, t)),
+            v=rng.standard_normal((n, t, 2)),
+            mask=np.ones((n, t)),
+            Ab=0.1 * rng.standard_normal((num_states, latent_dim, latent_dim * NLAGS + 1)),
+            Q=np.broadcast_to(np.eye(latent_dim), (num_states, latent_dim, latent_dim)),
+            delta_h=rng.standard_normal(num_states),
+            sigmasq_h=np.ones(num_states),
+            delta_v=rng.standard_normal((num_states, 2)),
+            sigmasq_v=np.ones(num_states),
+            pi=np.full((num_states, num_states), 1 / num_states),
+        ), "float32")
+        one_array = num_states * n * (t - NLAGS) * 4
+
+        def temporaries(fn):
+            compiled = jax.jit(fn).lower(jr.PRNGKey(0), args).compile()
+            return compiled.memory_analysis().temp_size_in_bytes
+
+        new = temporaries(lambda seed, a: allo_keypoint_slds.resample_discrete_stateseqs(seed, **a))
+        old = temporaries(lambda seed, a: stateseqs_0_3_14(seed, **a))
+    assert new < 1.5 * one_array
+    assert old > 2.5 * one_array
 
 
 def heading_and_centroid_inputs(half_length, padded_frames):

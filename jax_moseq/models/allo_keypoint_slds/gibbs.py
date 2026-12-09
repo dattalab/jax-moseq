@@ -20,30 +20,47 @@ from jax_moseq.models.keypoint_slds import (
     apply_rotation,
 )
 
-from jax_moseq.utils.distributions import hmm_smoothed_marginals, sample_hmm_stateseq
+from jax_moseq.utils.distributions import (
+    hmm_sampler_uses_log_space,
+    hmm_smoothed_marginals,
+    sample_hmm_stateseq_from_likelihoods,
+    sample_hmm_stateseq_from_log_likelihoods,
+)
 from jax_moseq.utils.kalman import extended_kalman_sample, kalman_sample
 
 from dynamax.nonlinear_gaussian_ssm import ParamsNLGSSM
 
 
-def _stateseq_log_likelihoods(
-    x, h, v, Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v
+def _segment_log_likelihoods(
+    x, h, v, mask, Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v
 ):
     """
-    Log likelihood of each discrete state at each time step, from pose,
-    heading and centroid dynamics.
+    Masked log likelihood of each discrete state at each time step of one
+    segment, from pose, heading and centroid dynamics.
+
+    Parameters
+    ----------
+    x : jax array of shape (T, latent_dim)
+        Latent trajectory.
+    h : jax array of shape (T,)
+        Heading angles.
+    v : jax array of shape (T, d)
+        Centroid positions.
+    mask : jax array of shape (T - n_lags,)
+        Binary indicator for the valid frames that have a discrete state.
+    Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v : jax arrays
+        See :py:func:`resample_discrete_stateseqs`.
 
     Returns
     ------
-    log_likelihoods : jax array of shape (N, T - n_lags, num_states)
+    log_likelihoods : jax array of shape (T - n_lags, num_states)
+        Zero at masked time steps.
     """
     nlags = get_nlags(Ab)
     ll_fun = jax.vmap(partial(allo_dynamics.allo_log_likelihood, h, v[..., :2]))
     log_likelihoods = ll_fun(delta_h, sigmasq_h, delta_v, sigmasq_v)[..., nlags - 1 :]
-    log_likelihoods = jnp.moveaxis(log_likelihoods, 0, -1)
-    # AR log likelihoods one segment at a time, so only one segment's whitened
-    # residuals are held at once
-    return log_likelihoods + jax.lax.map(lambda x: ar_log_likelihoods(x, Ab, Q), x)
+    log_likelihoods = log_likelihoods.T + ar_log_likelihoods(x, Ab, Q)
+    return log_likelihoods * mask[:, na]
 
 
 @jax.jit
@@ -52,6 +69,15 @@ def resample_discrete_stateseqs(
 ):
     """
     Resamples the discrete state sequence ``z``.
+
+    The log likelihood of each state at each time step is the sum of its
+    pose (AR), heading and centroid log likelihoods, computed and masked one
+    segment at a time (:py:func:`_segment_log_likelihoods`), so that only
+    the masked log likelihoods of all segments are held, as in
+    :py:func:`jax_moseq.models.arhmm.resample_discrete_stateseqs`, which
+    also gives the choice of sampler: in float32 the states are drawn in
+    log space, in any other precision from likelihoods scaled by each
+    frame's largest.
 
     Parameters
     ----------
@@ -75,7 +101,7 @@ def resample_discrete_stateseqs(
         Variance of change in heading for each discrete state.
     delta_v: jax array of shape (num_states, 2)
         Mean change in centroid for each discrete state.
-    sigmasq_v: jax array of shape (num_states, 2)
+    sigmasq_v: jax array of shape (num_states,)
         Variance of change in centroid for each discrete state.
     pi : jax_array of shape (num_states, num_states)
         Transition probabilities.
@@ -88,17 +114,29 @@ def resample_discrete_stateseqs(
         Discrete state sequences.
     """
     nlags = get_nlags(Ab)
-    num_samples = mask.shape[0]
+    params = (Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v)
+    segments = (x, h, v, mask.astype(float)[:, nlags:])
+    seeds = jr.split(seed, mask.shape[0])
 
-    log_likelihoods = _stateseq_log_likelihoods(
-        x, h, v, Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v
-    )
+    def log_likelihoods(args):
+        return _segment_log_likelihoods(*args, *params)
 
-    _, z = jax.vmap(sample_hmm_stateseq, in_axes=(0, na, 0, 0))(
-        jr.split(seed, num_samples),
-        pi,
-        log_likelihoods,
-        mask.astype(float)[:, nlags:],
+    ll_dtype = jax.eval_shape(log_likelihoods, tuple(a[0] for a in segments)).dtype
+    if hmm_sampler_uses_log_space(ll_dtype):
+        lls = jax.lax.map(log_likelihoods, segments)
+        _, z = jax.vmap(sample_hmm_stateseq_from_log_likelihoods, in_axes=(0, na, 0))(
+            seeds, pi, lls
+        )
+        return convert_data_precision(z)
+
+    def likelihoods(args):
+        log_likelihoods_ = log_likelihoods(args)
+        ll_max = log_likelihoods_.max(axis=1)
+        return jnp.exp(log_likelihoods_ - ll_max[:, na]), ll_max
+
+    probs, ll_max = jax.lax.map(likelihoods, segments)
+    _, z = jax.vmap(sample_hmm_stateseq_from_likelihoods, in_axes=(0, na, 0, 0))(
+        seeds, pi, probs, ll_max
     )
     return convert_data_precision(z)
 
@@ -112,7 +150,8 @@ def stateseq_marginals(
     Computes the marginal probability of each discrete state at each time
     step, using pose, heading and centroid dynamics. These are the marginals
     of the distribution that :py:func:`resample_discrete_stateseqs` samples
-    from.
+    from, and their log likelihoods are computed and masked one segment at a
+    time in the same way.
 
     Parameters
     ----------
@@ -147,11 +186,11 @@ def stateseq_marginals(
         Marginal probability of each discrete state at each time step.
     """
     nlags = get_nlags(Ab)
-
-    log_likelihoods = _stateseq_log_likelihoods(
-        x, h, v, Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v
+    params = (Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v)
+    masked_log_likelihoods = jax.lax.map(
+        lambda args: _segment_log_likelihoods(*args, *params),
+        (x, h, v, mask[:, nlags:]),
     )
-    masked_log_likelihoods = log_likelihoods * mask[:, nlags:, na]
 
     smoother = lambda lls: hmm_smoothed_marginals(pi, lls)
     return mixed_map(smoother)(masked_log_likelihoods)
