@@ -10,7 +10,11 @@ from N(mu_post, variance / lambda_post). The tests check
   variances follow the inverse-gamma posterior, for the Gibbs step and for
   the initialization from the prior;
 - that the variance and the mean are drawn with different keys, in the
-  Gibbs step, the initialization and the simulation of new data.
+  Gibbs step, the initialization and the simulation of new data;
+- that the Gibbs step, which sums each state's statistics a chunk of frames
+  at a time, draws what a dense computation over a (states, frames) mask
+  draws with the same keys, and that its compiled memory holds no
+  (states, frames) array.
 """
 
 import jax
@@ -204,3 +208,125 @@ def test_simulation_draws_state_heading_and_centroid_with_different_keys(recorde
     )
     assert [name for name, _ in recorded_keys] == ["choice", "normal", "normal"]
     assert_distinct(recorded_keys, seed)
+
+
+def long_segments(dtype):
+    """Three segments of 9,001 frames, longer than FRAMES_PER_CHUNK (4,096),
+    so each segment is summed in three chunks; six states, one of them
+    unused; the last 500 frames of the second segment masked; headings
+    that wrap around pi."""
+    rng = np.random.default_rng(7)
+    n, t, num_states = 3, 9001, 6
+    z = rng.integers(0, num_states - 1, (n, t - 1))
+    h = np.pi - 0.2 + 0.05 * rng.standard_normal((n, t)).cumsum(1)
+    v = 50 + 0.5 * rng.standard_normal((n, t, 2)).cumsum(1)
+    mask = np.ones((n, t))
+    mask[1, -500:] = 0
+    data = dict(h=h, v=v, z=z, mask=mask)
+    return {k: jnp.asarray(x, jnp.int32 if k == "z" else dtype) for k, x in data.items()}, num_states
+
+
+def dense_params(seed, mask, v, h, z, num_states, **hypparams):
+    """The step as jax-moseq 0.3.14 computed it, over a (states, frames)
+    mask, with the per-state draws of resample_heading_dynamics and
+    resample_centroid_dynamics."""
+    dh, dv = allo_gibbs.compute_delta_heading_centroid(h, v[..., :2])
+    dh, dv = dh.reshape(-1), dv.reshape(-1, 2)
+    masks = mask[..., 1:].reshape(1, -1) * jnp.eye(num_states, dtype=dh.dtype)[:, z.reshape(-1)]
+    seeds_h = jr.split(jr.split(seed)[0], num_states)
+    seeds_v = jr.split(jr.split(seed)[1], num_states)
+    h_args = [hypparams[k] for k in ("alpha0_h", "beta0_h", "lambda0_h")]
+    v_args = [hypparams[k] for k in ("alpha0_v", "beta0_v", "lambda0_v")]
+    in_axes = (0, 0, None, None, None, None)
+    delta_h, sigmasq_h = jax.vmap(allo_gibbs.resample_heading_dynamics, in_axes)(seeds_h, masks, dh, *h_args)
+    delta_v, sigmasq_v = jax.vmap(allo_gibbs.resample_centroid_dynamics, in_axes)(seeds_v, masks, dv, *v_args)
+    return delta_h, sigmasq_h, delta_v, sigmasq_v
+
+
+def dense_stats(mask, v, h, z, num_states):
+    """Each state's count, means and summed squared deviations, with numpy
+    in float64."""
+    dh, dv = map(np.asarray, allo_gibbs.compute_delta_heading_centroid(
+        jnp.asarray(h, jnp.float64), jnp.asarray(v, jnp.float64)))
+    w, z = np.asarray(mask, np.float64)[:, 1:], np.asarray(z)
+    out = []
+    for k in range(num_states):
+        wk = w * (z == k)
+        n = wk.sum()
+        mh = ((wk * dh).sum() + 1e-6) / (n + 1e-6)
+        mv = ((wk[..., None] * dv).sum((0, 1)) + 1e-6) / (n + 1e-6)
+        out.append((n, mh, mv, (wk * (dh - mh) ** 2).sum(), (wk[..., None] * (dv - mv) ** 2).sum()))
+    return [np.array(x) for x in zip(*out)]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_chunked_stats_equal_the_dense_sums(dtype):
+    """Counts exactly; means and squared deviations to float64 rounding in
+    float64 and to 2e-5 of their scale in float32."""
+    with jax.enable_x64(dtype == "float64"):
+        data, num_states = long_segments(dtype)
+        stats_ = allo_gibbs.allocentric_dynamics_stats(**data, num_states=num_states)
+        assert all(x.dtype == dtype for x in stats_)
+        stats_ = [np.asarray(x, np.float64) for x in stats_]
+    expected = dense_stats(**data, num_states=num_states)
+    assert expected[0][-1] == 0 and stats_[0][-1] == 0
+    np.testing.assert_array_equal(stats_[0], expected[0])
+    rtol = 1e-12 if dtype == "float64" else 2e-5
+    for ours, theirs in zip(stats_[1:], expected[1:]):
+        np.testing.assert_allclose(ours, theirs, rtol=rtol, atol=rtol * np.abs(theirs).max())
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_chunked_step_draws_what_the_dense_computation_draws(dtype):
+    """Same keys, same parameters: to 1e-12 in float64; in float32 the
+    variances to 1e-4 and the means to 1e-3 of their posterior standard
+    deviation, from summing in another order."""
+    with jax.enable_x64(dtype == "float64"):
+        data, num_states = long_segments(dtype)
+        seed = jr.PRNGKey(8)
+        chunked = allo_dynamics.resample_allocentric_dynamics_params(
+            seed, **data, **HYPPARAMS, num_states=num_states)
+        dense = jax.jit(dense_params, static_argnames="num_states")(
+            seed, **data, num_states=num_states, **HYPPARAMS)
+        for ours, theirs in zip(chunked, dense):
+            assert ours.dtype == theirs.dtype == dtype
+        chunked = [np.asarray(x, np.float64) for x in chunked]
+        dense = [np.asarray(x, np.float64) for x in dense]
+    n = dense_stats(**data, num_states=num_states)[0]
+    if dtype == "float64":
+        for ours, theirs in zip(chunked, dense):
+            np.testing.assert_allclose(ours, theirs, rtol=1e-12, atol=1e-15)
+        return
+    (delta_h, sigmasq_h, delta_v, sigmasq_v), (dh_ref, sh_ref, dv_ref, sv_ref) = chunked, dense
+    np.testing.assert_allclose(sigmasq_h, sh_ref, rtol=1e-4)
+    np.testing.assert_allclose(sigmasq_v, sv_ref, rtol=1e-4)
+    sd_h = np.sqrt(sh_ref / (HYPPARAMS["lambda0_h"] + n))
+    sd_v = np.sqrt(sv_ref / (HYPPARAMS["lambda0_v"] + n))
+    assert np.abs((delta_h - dh_ref) / sd_h).max() < 1e-3
+    assert np.abs((delta_v - dv_ref) / sd_v[:, None]).max() < 1e-3
+
+
+def test_step_holds_no_states_by_frames_array():
+    """XLA's memory analysis of the step at 50 states and 40 segments of
+    2,000 frames, in float32: its temporaries are less than a tenth of one
+    (states, frames) array. The dense computation's are several."""
+    rng = np.random.default_rng(9)
+    n, t, num_states = 40, 2000, 50
+    with jax.enable_x64(False):
+        data = dict(
+            mask=jnp.ones((n, t), jnp.float32),
+            v=jnp.asarray(rng.standard_normal((n, t, 2)), jnp.float32),
+            h=jnp.asarray(rng.standard_normal((n, t)), jnp.float32),
+            z=jnp.asarray(rng.integers(0, num_states, (n, t - 1)), jnp.int32),
+        )
+        one_array = num_states * n * t * 4
+
+        def temporaries(fn):
+            compiled = jax.jit(fn).lower(jr.PRNGKey(0), data).compile()
+            return compiled.memory_analysis().temp_size_in_bytes
+
+        chunked = temporaries(lambda seed, d: allo_dynamics.resample_allocentric_dynamics_params(
+            seed, **d, **HYPPARAMS, num_states=num_states))
+        dense = temporaries(lambda seed, d: dense_params(seed, **d, num_states=num_states, **HYPPARAMS))
+    assert chunked < 0.1 * one_array
+    assert dense > one_array
