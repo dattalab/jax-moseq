@@ -140,7 +140,7 @@ def resample_obs_variance(seed, Y, mask, Cd, x, v, h, s, nu_sigma, sigmasq_0, **
     """
     sqerr = compute_squared_error(Y, x, v, h, Cd, mask)
     return slds.resample_obs_variance_from_sqerr(
-        seed, sqerr, mask, s, nu_sigma, sigmasq_0
+        seed, sqerr, mask, s, nu_sigma, sigmasq_0, d=Y.shape[-1]
     )
 
 
@@ -178,7 +178,9 @@ def resample_scales(seed, Y, x, v, h, Cd, sigmasq, nu_s, s_0, **kwargs):
         Noise scales.
     """
     sqerr = compute_squared_error(Y, x, v, h, Cd)
-    return slds.resample_scales_from_sqerr(seed, sqerr, sigmasq, nu_s, s_0)
+    return slds.resample_scales_from_sqerr(
+        seed, sqerr, sigmasq, nu_s, s_0, d=Y.shape[-1]
+    )
 
 
 @jax.jit

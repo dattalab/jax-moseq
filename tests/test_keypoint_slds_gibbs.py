@@ -22,7 +22,8 @@
   conditional: the draws' probability integral transform is uniform, at low
   concentrations and at those of real data.
 - The scale (s) step draws s = variance / (2 g) with g from the gamma
-  conditional, in float64.
+  conditional with (nu_s + d) / 2 degrees of freedom, d = 2 coordinates per
+  keypoint, in float64.
 
 Everything runs on a few hundred synthetic frames so the module finishes in
 seconds.
@@ -274,7 +275,8 @@ def test_heading_draws_follow_the_von_mises_conditional(data, model, noise_scale
 
 def test_scale_draws_follow_the_gamma_conditional(data, model):
     """30,000 draws (10 seeds x 600 frames x 5 keypoints): g = variance / (2 s)
-    transformed by the CDF of Gamma((nu_s + 3) / 2)."""
+    transformed by the CDF of Gamma((nu_s + d) / 2), with d = 2 coordinates
+    per keypoint."""
     inputs = step_inputs(data, model)
     obs = model["hypparams"]["obs_hypparams"]
     s_0 = model["noise_prior"]
@@ -287,7 +289,7 @@ def test_scale_draws_follow_the_gamma_conditional(data, model):
     sqerr = gibbs.compute_squared_error(i["Y"], i["x"], i["v"], i["h"], i["Cd"])
     variance = sqerr / i["sigmasq"] + s_0 * obs["nu_s"]
     g = np.asarray(variance / (2 * s))
-    a = (obs["nu_s"] + 3) / 2
+    a = (obs["nu_s"] + i["Y"].shape[-1]) / 2
 
     assert s.dtype == jnp.float64
     assert stats.kstest(stats.gamma.cdf(g, a).ravel(), "uniform").pvalue > 0.01

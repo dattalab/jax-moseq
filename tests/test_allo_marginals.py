@@ -4,8 +4,10 @@ The marginals must be the per-frame distribution that
 ``allo_keypoint_slds.resample_discrete_stateseqs`` draws labels from: pose
 (AR) log-likelihoods plus heading and centroid log-likelihoods. The tests
 check them against an enumeration of every label sequence, against draws
-from the sampler, and against the pose-only marginals in the case where the
-heading and centroid terms carry no information.
+from the sampler, against the pose-only marginals in the case where the
+heading and centroid terms carry no information, and against jax-moseq
+0.3.14's computation, which formed the heading and centroid log likelihoods
+of every segment at once.
 
 Everything runs on a few dozen synthetic frames so the module finishes in
 seconds.
@@ -23,7 +25,11 @@ import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 from scipy.stats import multivariate_normal, norm  # noqa: E402
 
-from jax_moseq.models import allo_keypoint_slds, arhmm  # noqa: E402
+from jax_moseq.models import allo_dynamics, allo_keypoint_slds, arhmm  # noqa: E402
+from jax_moseq.utils import mixed_map  # noqa: E402
+from jax_moseq.utils.autoregression import ar_log_likelihoods  # noqa: E402
+from jax_moseq.utils.distributions import hmm_smoothed_marginals  # noqa: E402
+from jax_moseq.utils.precision import full_float32_matmuls  # noqa: E402
 
 N_SESSIONS = 2
 T = 60
@@ -268,3 +274,30 @@ def test_pose_only_marginals_do_not_match_the_sampler(
     )
 
     assert np.abs(np.asarray(pose_only) - sampler_frequencies).max() > 0.3
+
+
+@jax.jit
+@full_float32_matmuls
+def marginals_0_3_14(x, h, v, mask, Ab, Q, delta_h, sigmasq_h, delta_v, sigmasq_v, pi):
+    """jax-moseq 0.3.14's stateseq_marginals: the heading and centroid log
+    likelihoods of every segment at once, the AR log likelihoods one segment
+    at a time, their sum masked, then the smoother."""
+    from functools import partial
+
+    nlags = Ab.shape[-1] // Ab.shape[-2]
+    ll_fun = jax.vmap(partial(allo_dynamics.allo_log_likelihood, h, v[..., :2]))
+    lls = jnp.moveaxis(ll_fun(delta_h, sigmasq_h, delta_v, sigmasq_v)[..., nlags - 1 :], 0, -1)
+    lls = lls + jax.lax.map(lambda x: ar_log_likelihoods(x, Ab, Q), x)
+    return mixed_map(lambda l: hmm_smoothed_marginals(pi, l))(lls * mask[:, nlags:, None])
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_marginals_equal_0_3_14s(data, params, dtype):
+    """Bit for bit, on the module's data with masked frames, in float32
+    and float64."""
+    with jax.enable_x64(dtype == "float64"):
+        cast = {k: jnp.asarray(v, dtype) for k, v in {**data, **params}.items()}
+        marginals = allo_keypoint_slds.stateseq_marginals(**cast)
+        expected = marginals_0_3_14(**cast)
+        assert marginals.dtype == dtype
+        np.testing.assert_array_equal(np.asarray(marginals), np.asarray(expected))

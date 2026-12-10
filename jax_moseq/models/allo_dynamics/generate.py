@@ -75,12 +75,14 @@ def generate_next_state(seed, z, h, v, delta_h, sigmasq_h, delta_v, sigmasq_v, p
     v : jax array of shape (2,)
         Next centroid.
     """
+    seed_z, seed_h, seed_v = jr.split(seed, 3)
+
     # sample the next state
-    z = jr.choice(seed, jnp.arange(pi.shape[0]), p=pi[z])
+    z = jr.choice(seed_z, jnp.arange(pi.shape[0]), p=pi[z])
 
     # sample the next heading and centroid
-    dh = jr.normal(seed, (1,)) * jnp.sqrt(sigmasq_h[z]) + delta_h[z]
-    dv = jr.normal(seed, (2,)) * jnp.sqrt(sigmasq_v[z]) + delta_v[z]
+    dh = jr.normal(seed_h, (1,)) * jnp.sqrt(sigmasq_h[z]) + delta_h[z]
+    dv = jr.normal(seed_v, (2,)) * jnp.sqrt(sigmasq_v[z]) + delta_v[z]
 
     R = angle_to_rotation_matrix(-h, 2)
     v = v + dv @ R
