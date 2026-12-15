@@ -19,8 +19,10 @@ import jax.numpy as jnp  # noqa: E402
 import jax.random as jr  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
+from dynamax.hidden_markov_model.inference import hmm_posterior_mode  # noqa: E402
 
 from jax_moseq.models import arhmm, robust_arhmm  # noqa: E402
+from jax_moseq.utils import get_mixed_map_iters, set_mixed_map_iters  # noqa: E402
 from jax_moseq.models.robust_arhmm.log_prob import (  # noqa: E402
     _whitened_quadratic,
 )
@@ -178,6 +180,33 @@ class TestStateseqMode:
             robust_arhmm.stateseq_mode(*args),
             robust_arhmm.stateseq_mode(*args),
         )
+
+    @pytest.mark.parametrize("iters", [1, 2, N_SESSIONS])
+    def test_chunking_matches_unchunked_decode(
+        self, data: dict, model: dict, iters: int
+    ) -> None:
+        """Decoding a chunk of sessions at a time must not change any path."""
+        p = model["params"]
+        lls = jnp.moveaxis(
+            jax.lax.map(
+                lambda params: robust_arhmm.robust_ar_log_likelihood(
+                    data["x"], params
+                ),
+                (p["Ab"], p["Q"], p["nu"]),
+            ), 0, -1) * data["mask"][:, NLAGS:, None]
+        init = jnp.ones(NUM_STATES) / NUM_STATES
+        expected = jax.vmap(
+            lambda l: hmm_posterior_mode(init, p["pi"], l))(lls)
+
+        old = get_mixed_map_iters()
+        set_mixed_map_iters(iters)
+        try:
+            z = robust_arhmm.stateseq_mode(
+                data["x"], data["mask"], p["Ab"], p["Q"], p["nu"], p["pi"]
+            )
+        finally:
+            set_mixed_map_iters(old)
+        np.testing.assert_array_equal(z, expected)
 
     def test_returns_the_maximum_probability_path(self, data, model):
         """Scored against every path, not just against a plausible one.
