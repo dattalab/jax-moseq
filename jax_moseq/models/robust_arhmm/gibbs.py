@@ -4,10 +4,7 @@ import jax.random as jr
 
 from functools import partial
 
-from dynamax.hidden_markov_model.inference import hmm_posterior_mode
-
-from jax_moseq.utils import nan_check, mixed_map
-from jax_moseq.utils import convert_data_precision
+from jax_moseq.utils import nan_check, mixed_map, mixed_map_jit
 from jax_moseq.utils.distributions import (
     hmm_smoothed_marginals,
     sample_hmm_stateseq,
@@ -15,8 +12,12 @@ from jax_moseq.utils.distributions import (
 from jax_moseq.utils.autoregression import get_nlags
 from jax_moseq.utils.transitions import resample_hdp_transitions
 
-from jax_moseq.models.arhmm.gibbs import _resample_ar_params
+from jax_moseq.models.arhmm.gibbs import (
+    _resample_ar_params,
+    mixed_map_stateseq_mode,
+)
 from jax_moseq.models.robust_arhmm.log_prob import (
+    map_log_likelihoods,
     nu_log_posterior,
     robust_ar_log_likelihood,
     tau_posterior_params,
@@ -91,8 +92,10 @@ def stateseq_marginals(x, mask, Ab, Q, nu, pi, **kwargs):
     return mixed_map(smoother)(masked_log_likelihoods)
 
 
-@jax.jit
-def stateseq_mode(x, mask, Ab, Q, nu, pi, **kwargs):
+@mixed_map_jit
+def stateseq_mode(
+    x, mask, Ab, Q, nu, pi, *, mixed_map_iters=None, mixed_map_gpus=None, **kwargs
+):
     """Most probable state sequence at each time step.
 
     The Viterbi counterpart of :py:func:`stateseq_marginals`: it returns the
@@ -123,18 +126,14 @@ def stateseq_mode(x, mask, Ab, Q, nu, pi, **kwargs):
     z : jax array of shape (N, T - nlags)
         Most probable discrete state at each time step.
     """
-    nlags = get_nlags(Ab)
-    num_states = pi.shape[0]
-
-    initial_distribution = jnp.ones(num_states) / num_states
-    log_likelihoods = jax.lax.map(
-        partial(robust_ar_log_likelihood, x), (Ab, Q, nu)
+    return mixed_map_stateseq_mode(
+        lambda x, mask: map_log_likelihoods(x, mask, Ab, Q, nu),
+        x,
+        mask,
+        pi,
+        mixed_map_iters,
+        mixed_map_gpus,
     )
-    log_likelihoods = jnp.moveaxis(log_likelihoods, 0, -1)
-    masked_log_likelihoods = log_likelihoods * mask[:, nlags:, na]
-
-    decode = lambda lls: hmm_posterior_mode(initial_distribution, pi, lls)
-    return convert_data_precision(mixed_map(decode)(masked_log_likelihoods))
 
 
 @jax.jit
