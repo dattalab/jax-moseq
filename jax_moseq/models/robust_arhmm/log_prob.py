@@ -7,7 +7,10 @@ from jax.scipy.special import gammaln
 from jax_moseq.utils.distributions import hmm_marginal_log_likelihood
 
 from jax_moseq.utils.autoregression import apply_ar_params, get_nlags
-from jax_moseq.models.arhmm.log_prob import discrete_stateseq_log_prob
+from jax_moseq.models.arhmm.log_prob import (
+    discrete_stateseq_log_prob,
+    map_segment_log_likelihoods,
+)
 
 na = jnp.newaxis
 
@@ -99,6 +102,24 @@ def robust_ar_log_likelihood(x, params):
         - d / 2.0 * jnp.log(jnp.pi)
         - half_logdet
     )
+
+
+def map_log_likelihoods(
+    x: jax.Array, mask: jax.Array, Ab: jax.Array, Q: jax.Array, nu: jax.Array
+) -> jax.Array:
+    """Masked robust AR log likelihoods of a chunk of segments.
+
+    The robust counterpart of
+    :py:func:`jax_moseq.models.arhmm.log_prob.map_log_likelihoods`: segments
+    are evaluated one at a time, each under every state at once, so the result
+    of shape (n, T - nlags, num_states) is built with the states on the last
+    axis rather than moved there from a states-first array (see
+    :py:func:`jax_moseq.models.arhmm.gibbs.mixed_map_stateseq_mode`).
+    """
+    segment_lls = lambda x: jax.vmap(
+        partial(robust_ar_log_likelihood, x), out_axes=-1
+    )((Ab, Q, nu))
+    return map_segment_log_likelihoods(segment_lls, x, mask, get_nlags(Ab))
 
 
 def tau_posterior_params(x, z, Ab, Q, nu, **kwargs):

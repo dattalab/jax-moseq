@@ -209,7 +209,11 @@ def compare_3d_draws(p, sigmasq, seeds, dtype):
             seed, p["Y"], p["mask"], p["Cd"], p["x"], p["v"], p["h"], p["s"], nu_sigma, sigmasq_0
         )
         new_s = keypoint_slds.resample_scales(seed, *args)
-        old_s = scales_0_3_14(seed, *args)
+        # resample_scales draws each session with its own seed from
+        # jr.split(seed, N), so 0.3.14's draw is replayed per session
+        old_s = jax.vmap(
+            lambda sd, Y, x, v, h: scales_0_3_14(sd, Y, x, v, h, *args[4:])
+        )(jr.split(seed, p["Y"].shape[0]), *args[:4])
         assert new_sigmasq.dtype == new_s.dtype == dtype
         np.testing.assert_array_equal(new_sigmasq, old_sigmasq)
         np.testing.assert_array_equal(new_s, old_s)
