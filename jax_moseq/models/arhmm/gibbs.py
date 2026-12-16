@@ -30,6 +30,7 @@ from jax_moseq.utils.autoregression import (
 from jax_moseq.models.arhmm.log_prob import map_log_likelihoods
 from jax_moseq.utils.transitions import resample_hdp_transitions
 from functools import partial
+from typing import Callable, Optional
 
 na = jnp.newaxis
 
@@ -170,10 +171,38 @@ def stateseq_mode(
     z : jax array of shape (N, T - nlags)
         Most probable discrete state at each time step.
     """
+    return mixed_map_stateseq_mode(
+        lambda x, mask: map_log_likelihoods(x, mask, Ab, Q),
+        x,
+        mask,
+        pi,
+        mixed_map_iters,
+        mixed_map_gpus,
+    )
+
+
+def mixed_map_stateseq_mode(
+    chunk_log_likelihoods: Callable[[jax.Array, jax.Array], jax.Array],
+    x: jax.Array,
+    mask: jax.Array,
+    pi: jax.Array,
+    iters: Optional[int],
+    gpus: Optional[int],
+) -> jax.Array:
+    """Viterbi path of each segment, decoded a chunk of segments at a time.
+
+    ``chunk_log_likelihoods(x, mask)`` maps a chunk of segments to their
+    masked (n, T - nlags, num_states) log likelihoods, e.g. with
+    :py:func:`jax_moseq.models.arhmm.log_prob.map_segment_log_likelihoods`,
+    which builds them with the states already on the last axis. Moving a
+    states-first array's state axis last instead hands XLA a transposed layout
+    that, under jax 0.12.1 on GPU, it propagates onto the Viterbi's max/argmax
+    reduction and then fails to compile (RET_CHECK in reduce_decomposer.cc).
+    """
     initial_distribution = jnp.ones(pi.shape[0]) / pi.shape[0]
     decode = jax.vmap(lambda lls: hmm_posterior_mode(initial_distribution, pi, lls))
-    chunk_modes = lambda x, mask: decode(map_log_likelihoods(x, mask, Ab, Q))
-    mixed = mixed_map(chunk_modes, iters=mixed_map_iters, gpus=mixed_map_gpus, batched=True)
+    chunk_modes = lambda x, mask: decode(chunk_log_likelihoods(x, mask))
+    mixed = mixed_map(chunk_modes, iters=iters, gpus=gpus, batched=True)
     return convert_data_precision(mixed(x, mask))
 
 

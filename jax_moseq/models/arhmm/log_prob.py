@@ -10,27 +10,42 @@ from jax_moseq.utils.autoregression import (
 from jax_moseq.utils.precision import full_float32_matmuls
 from jax_moseq.utils.distributions import hmm_marginal_log_likelihood
 from functools import partial
+from typing import Callable
 
 na = jnp.newaxis
 
 
-def map_log_likelihoods(x, mask, Ab, Q, transform=lambda lls: lls):
+def map_segment_log_likelihoods(
+    segment_log_likelihoods: Callable[[jax.Array], jax.Array],
+    x: jax.Array,
+    mask: jax.Array,
+    nlags: int,
+    transform: Callable = lambda lls: lls,
+) -> jax.Array:
     """Masked log likelihoods of a chunk of segments, one segment at a time.
 
     Meant for the chunk function of a ``batched``
     :py:func:`jax_moseq.utils.mixed_map` over segments. A segment's
-    (T - nlags, num_states) log likelihoods are masked and passed through
+    (T - nlags, num_states) log likelihoods, from
+    ``segment_log_likelihoods(x[i])``, are masked and passed through
     ``transform`` before the next segment's are computed, so only one
-    segment's whitened residuals, and whatever ``transform`` returns, are held
-    for the whole chunk.
+    segment's temporaries, and whatever ``transform`` returns, are held for
+    the whole chunk.
     """
-    nlags = get_nlags(Ab)
 
     def per_segment(args):
         x, mask = args
-        return transform(ar_log_likelihoods(x, Ab, Q) * mask[nlags:, na])
+        return transform(segment_log_likelihoods(x) * mask[nlags:, na])
 
     return jax.lax.map(per_segment, (x, mask))
+
+
+def map_log_likelihoods(x, mask, Ab, Q, transform=lambda lls: lls):
+    """AR log likelihoods of a chunk of segments
+    (:py:func:`map_segment_log_likelihoods`)."""
+    return map_segment_log_likelihoods(
+        lambda x: ar_log_likelihoods(x, Ab, Q), x, mask, get_nlags(Ab), transform
+    )
 
 
 def discrete_stateseq_log_prob(z, pi, **kwargs):
